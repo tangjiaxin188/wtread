@@ -1,8 +1,17 @@
 # wtread
 
-[![Zig](https://img.shields.io/badge/Zig-0.17.1_MIT-F7A41D?style=flat-square)](https://github.com/ziglang/zig) [![FTXUI](https://img.shields.io/badge/FTXUI-7.0.3_MIT-00A8E8?style=flat-square)](https://github.com/ArthurSonzogni/FTXUI) [![QuickJS-ng](https://img.shields.io/badge/QuickJS--ng-0.19.0_MIT-4B8BBE?style=flat-square)](https://github.com/quickjs-ng/quickjs) [![Readability](https://img.shields.io/badge/Readability-0.6.0_Apache--2.0-FF7139?style=flat-square)](https://github.com/mozilla/readability) [![nlohmann/json](https://img.shields.io/badge/nlohmann%2Fjson-3.12.0_MIT-009EE3?style=flat-square)](https://github.com/nlohmann/json) [![libcurl](https://img.shields.io/badge/libcurl-8.24.0_curl-073551?style=flat-square)](https://github.com/curl/curl)
+<p align="center">
+  <a href="https://github.com/ziglang/zig"><img alt="Zig 0.17.1 MIT" src="https://img.shields.io/badge/Zig-0.17.1_MIT-F7A41D?style=flat-square"></a>
+  <a href="https://github.com/ArthurSonzogni/FTXUI"><img alt="FTXUI 7.0.3 MIT" src="https://img.shields.io/badge/FTXUI-7.0.3_MIT-00A8E8?style=flat-square"></a>
+  <a href="https://github.com/quickjs-ng/quickjs"><img alt="QuickJS-ng 0.19.0 MIT" src="https://img.shields.io/badge/QuickJS--ng-0.19.0_MIT-4B8BBE?style=flat-square"></a>
+  <a href="https://github.com/mozilla/readability"><img alt="Readability 0.6.0 Apache-2.0" src="https://img.shields.io/badge/Readability-0.6.0_Apache--2.0-FF7139?style=flat-square"></a>
+  <a href="https://github.com/nlohmann/json"><img alt="nlohmann/json 3.12.0 MIT" src="https://img.shields.io/badge/nlohmann%2Fjson-3.12.0_MIT-009EE3?style=flat-square"></a>
+  <a href="https://github.com/curl/curl"><img alt="libcurl 8.24.0 curl" src="https://img.shields.io/badge/libcurl-8.24.0_curl-073551?style=flat-square"></a>
+</p>
 
-![screenshot](screenshot.png)
+<p align="center">
+  <img alt="wtread screenshot" src="screenshot.png" width="720">
+</p>
 
 `wtread` 是一个运行在终端里的网页阅读器：抓取网页后用 Mozilla Readability 提取正文，以分块文件格式保存到本地，并在终端中提供标签页、目录跳转、排版样式、鼠标操作和自动翻页等阅读功能。
 
