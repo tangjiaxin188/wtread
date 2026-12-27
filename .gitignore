@@ -1,0 +1,16 @@
+# Build outputs
+zig-out/
+.zig-cache/
+
+# Upstream repositories (full checkouts, not tracked; only *_embed/ is tracked)
+FTXUI/
+quickjs/
+readability/
+
+# Test output
+test/output/
+
+# Runtime generated files
+*.wtrd
+*.wtrh
+*.blocks.json

@@ -1,0 +1,16 @@
+{
+  "jsDir": "",
+  "userAgent": "wtread/0.1",
+  "connectTimeoutMs": 10000,
+  "requestTimeoutMs": 30000,
+  "extractionTimeoutMs": 15000,
+  "maxHtmlBytes": 8388608,
+  "quickjsMemoryLimitBytes": 268435456,
+  "readability": {
+    "charThreshold": 500,
+    "maxElemsToParse": 100000,
+    "keepClasses": false,
+    "disableJsonLd": false,
+    "debug": false
+  }
+}
