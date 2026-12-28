@@ -517,7 +517,8 @@ std::string serializeMetadata(const Article& article) {
   json["publishedTime"] = article.publishedTime;
   json["excerpt"] = article.excerpt;
   json["length"] = article.length;
-  return json.dump();
+  return json.dump(-1, ' ', false,
+                   nlohmann::json::error_handler_t::replace);
 }
 
 Result<ArticleMetadata> parseMetadata(std::string_view text,

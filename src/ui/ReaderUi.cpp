@@ -288,7 +288,9 @@ void SaveBlocksSidecar(const std::filesystem::path& article_path,
   if (!out) {
     return;
   }
-  out << root.dump(2) << "\n";
+  out << root.dump(2, ' ', false,
+                       nlohmann::json::error_handler_t::replace)
+        << "\n";
   out.close();
   std::error_code error;
   std::filesystem::rename(temp, sidecar, error);
@@ -1406,6 +1408,13 @@ void ReaderUi::StartLoad(std::string raw_url) {
   const std::optional<std::filesystem::path> local_path =
       ResolveLocalFilePath(trimmed);
   if (local_path) {
+    std::error_code local_error;
+    if (!std::filesystem::is_regular_file(*local_path, local_error)) {
+      mode_ = Mode::Home;
+      status_message_ =
+          "本地文件不存在或不可读：" + local_path->string();
+      return;
+    }
     OpenLocalFile(*local_path);
     return;
   }
@@ -2007,7 +2016,9 @@ void ReaderUi::SaveHistory() {
   if (!out) {
     return;
   }
-  out << root.dump(2) << "\n";
+  out << root.dump(2, ' ', false,
+                       nlohmann::json::error_handler_t::replace)
+        << "\n";
   out.close();
   std::error_code error;
   std::filesystem::rename(temp, path, error);

@@ -7,6 +7,7 @@
 #include <climits>
 #include <condition_variable>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <exception>
 #include <filesystem>
@@ -19,6 +20,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <stdexcept>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -27,8 +29,135 @@
 #include "TextDecode.hpp"
 #include "curl_impl.hpp"
 
+#if !defined(_WIN32)
+#include <pthread.h>
+#endif
+
 namespace core {
 namespace {
+
+#if !defined(_WIN32)
+// musl 的默认线程栈只有 128 KiB；QuickJS 的栈上限设置为 2 MiB，
+// 如果直接使用 std::thread，实际线程栈会先溢出。这里用 pthread 显式分配更大的栈。
+class WorkerThread {
+ public:
+  using Entry = void (*)(void*);
+
+  WorkerThread() = default;
+  ~WorkerThread() {
+    if (!joinable_) {
+      return;
+    }
+    if (isCurrentThread()) {
+      pthread_detach(thread_);
+    } else {
+      pthread_join(thread_, nullptr);
+    }
+    joinable_ = false;
+  }
+  WorkerThread(const WorkerThread&) = delete;
+  WorkerThread& operator=(const WorkerThread&) = delete;
+
+  void start(Entry entry, void* arg) {
+    entry_ = entry;
+    arg_ = arg;
+    pthread_attr_t attr;
+    int rc = pthread_attr_init(&attr);
+    if (rc != 0) {
+      throw std::runtime_error("pthread_attr_init failed: " +
+                               std::string(std::strerror(rc)));
+    }
+    const std::size_t candidates[] = {
+        8u * 1024u * 1024u,
+        4u * 1024u * 1024u,
+        1u * 1024u * 1024u,
+    };
+    bool stackConfigured = false;
+    for (std::size_t size : candidates) {
+      if (pthread_attr_setstacksize(&attr, size) == 0) {
+        stackConfigured = true;
+        break;
+      }
+    }
+    if (!stackConfigured) {
+      pthread_attr_destroy(&attr);
+      throw std::runtime_error("pthread_attr_setstacksize failed");
+    }
+    rc = pthread_create(&thread_, &attr, &WorkerThread::trampoline, this);
+    pthread_attr_destroy(&attr);
+    if (rc != 0) {
+      throw std::runtime_error("pthread_create failed: " +
+                               std::string(std::strerror(rc)));
+    }
+    joinable_ = true;
+  }
+
+  bool joinable() const noexcept { return joinable_; }
+
+  bool isCurrentThread() const noexcept {
+    return joinable_ && pthread_equal(thread_, pthread_self()) != 0;
+  }
+
+  void join() noexcept {
+    if (joinable_) {
+      pthread_join(thread_, nullptr);
+      joinable_ = false;
+    }
+  }
+
+ private:
+  static void* trampoline(void* opaque) {
+    auto* self = static_cast<WorkerThread*>(opaque);
+    if (self->entry_ != nullptr) {
+      self->entry_(self->arg_);
+    }
+    return nullptr;
+  }
+
+  pthread_t thread_{};
+  Entry entry_ = nullptr;
+  void* arg_ = nullptr;
+  bool joinable_ = false;
+};
+#else
+class WorkerThread {
+ public:
+  using Entry = void (*)(void*);
+
+  ~WorkerThread() {
+    if (thread_.joinable()) {
+      if (thread_.get_id() == std::this_thread::get_id()) {
+        thread_.detach();
+      } else {
+        thread_.join();
+      }
+    }
+  }
+  WorkerThread(const WorkerThread&) = delete;
+  WorkerThread& operator=(const WorkerThread&) = delete;
+
+  void start(Entry entry, void* arg) {
+    thread_ = std::thread([entry, arg] {
+      if (entry != nullptr) {
+        entry(arg);
+      }
+    });
+  }
+
+  bool joinable() const noexcept { return thread_.joinable(); }
+  bool isCurrentThread() const noexcept {
+    return thread_.joinable() && thread_.get_id() == std::this_thread::get_id();
+  }
+  void join() noexcept {
+    if (thread_.joinable()) {
+      thread_.join();
+    }
+  }
+
+ private:
+  std::thread thread_;
+};
+#endif
 
 class ProgressEmitter {
  public:
@@ -502,14 +631,18 @@ struct ReaderService::Impl {
   std::condition_variable cv;
   std::deque<Job> queue;
   std::unordered_map<LoadId, std::shared_ptr<std::atomic_bool>> cancels;
-  std::thread worker;
+  WorkerThread worker;
   std::atomic<LoadId> nextId{1};
   std::atomic<bool> stopping{false};
   bool busy = false;
 
   ~Impl() { shutdown(); }
 
-  void start() { worker = std::thread([this] { workerLoop(); }); }
+  static void workerEntry(void* opaque) {
+    static_cast<Impl*>(opaque)->workerLoop();
+  }
+
+  void start() { worker.start(&Impl::workerEntry, this); }
 
   void workerLoop();
   void executeJob(Job job);
@@ -591,8 +724,7 @@ void ReaderService::Impl::shutdown() {
     cv.notify_all();
   }
 
-  if (worker.joinable() &&
-      worker.get_id() != std::this_thread::get_id()) {
+  if (worker.joinable() && !worker.isCurrentThread()) {
     worker.join();
   }
 
