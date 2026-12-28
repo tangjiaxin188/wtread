@@ -44,8 +44,8 @@ const builtin = @import("builtin");
 // 单独的 FTXUI 库或头文件。
 //
 // 目标平台限制：
-//   - 不支持 musl target：系统 libcurl 通常是 glibc ABI，与 musl 链接会冲突；
-//     检测到 musl 时会直接退出并打印提示。
+//   - 从非 musl 宿主交叉编译到 musl target 会被阻止：系统 libcurl 通常是 glibc ABI；
+//   - Alpine 等原生 musl 系统可以使用系统 musl libcurl（需安装 curl-dev）。
 //
 // 其他依赖：
 //   - libcurl：仅使用系统库（链接 -lcurl，不内嵌源码）；
@@ -312,14 +312,14 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    // 系统 libcurl 通常依赖 glibc；musl target 直接停止并给出明确提示。
-    if (target.result.abi.isMusl()) {
+    // 仅阻止从非 musl 宿主交叉编译到 musl target（系统 libcurl 是 glibc ABI）。
+    // Alpine 等原生 musl 系统可以安装 curl-dev 后直接构建。
+    if (target.result.abi.isMusl() and !b.graph.host.result.abi.isMusl()) {
         std.process.fatal(
-            \\wtread 不支持 musl 目标：
-            \\  HTTP 抓取依赖系统 libcurl，而系统 libcurl 通常由 glibc 编译，
-            \\  链接 musl target 会出现 libc/ABI 冲突。
-            \\  请使用 glibc 目标（例如 -Dtarget=x86_64-linux-gnu），
-            \\  或在实现不依赖 libcurl 的 HTTP 后端后再使用 musl。
+            \\wtread 暂不支持从非 musl 宿主交叉编译到 musl target：
+            \\  系统 libcurl 通常是宿主 glibc ABI，与 musl target 链接会发生 libc/ABI 冲突。
+            \\  如果是在 Alpine 等 musl 系统上原生构建，请先安装 curl-dev，然后直接运行 zig build；
+            \\  在 glibc 宿主上请使用 glibc target（例如 -Dtarget=x86_64-linux-gnu）。
             ,
             .{},
         );
