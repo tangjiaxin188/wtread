@@ -7,6 +7,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -17,6 +18,10 @@
 
 #include "core/Article.hpp"
 #include "core/ReaderService.hpp"
+
+namespace core {
+class ArticleFile;
+}
 
 namespace wtread::ui {
 
@@ -83,7 +88,6 @@ class ReaderUi {
     core::Article article;
     bool has_article = false;
     bool local_file_opened = false;
-    std::string formatted_text;
     std::string local_file_path;
     std::string save_error;
     core::Error last_error;
@@ -99,6 +103,99 @@ class ReaderUi {
     bool last_landscape = false;
     bool auto_scroll_enabled = false;
   };
+
+  struct HistoryEntry {
+    std::string title;
+    std::string value;
+  };
+
+  enum class ViewKind {
+    Title,
+    Meta,
+    Source,
+    Excerpt,
+    Gap,
+    Heading,
+    Paragraph,
+    ListItem,
+    Quote,
+    Code,
+    Image,
+    Separator,
+  };
+
+  struct ViewLine {
+    ViewKind kind = ViewKind::Paragraph;
+    int level = 0;
+    int indent = 0;
+    bool marker = false;
+    bool ordered = false;
+    int ordinal = 0;
+
+    std::string inline_text;
+
+    bool from_file = false;
+    std::uint64_t stream_offset = 0;
+    std::uint32_t stream_length = 0;
+
+    int block_index = -1;
+    std::uint32_t block_offset = 0;
+    std::uint32_t block_length = 0;
+  };
+
+  struct ViewHeading {
+    int line = 0;
+    std::string title;
+    int level = 1;
+  };
+
+  struct LocalChunkInfo {
+    std::uint64_t stream_start = 0;
+    std::uint32_t used_length = 0;
+  };
+
+  // 本地 .wtrd 的逻辑行索引。只为整行保存元信息和折行后的行数，
+  // 真正的 ViewLine 只在渲染可见窗口时按需生成，避免打开大文件时
+  // 构造几十万条完整 ViewLine 并长期占用内存。
+  struct LocalDocLine {
+    ViewKind kind = ViewKind::Paragraph;
+    int level = 0;
+    int indent = 0;
+    bool marker = false;
+    bool ordered = false;
+    int ordinal = 0;
+    bool from_file = false;
+    std::uint64_t stream_offset = 0;
+    std::uint32_t stream_length = 0;
+    int rows = 1;
+    int row_start = 0;
+  };
+
+  struct LocalIndex {
+    std::string path;
+    int width = -1;
+    std::uintmax_t file_size = 0;
+    bool have_mtime = false;
+    std::filesystem::file_time_type mtime{};
+    std::vector<LocalDocLine> lines;
+    std::vector<ViewLine> header_lines;
+    std::vector<ViewHeading> headings;
+    std::vector<LocalChunkInfo> chunks;
+    int body_rows = 0;
+  };
+
+  // --- 视图缓存 ---
+  void InvalidateViewLayout();
+  void EnsureViewLayout(int width);
+  int TotalViewLineCount() const;
+  void CollectVisibleLines(int top,
+                           int count,
+                           std::vector<ViewLine>& out);
+  std::string FetchViewLineText(const ViewLine& line);
+  std::string ReadLocalRange(std::uint64_t offset, std::uint32_t length);
+  ftxui::Element RenderViewLine(const ViewLine& line);
+  void ApplyPendingLocalProgress(int scroll_range);
+  void SaveLocalProgress();
 
   // --- 事件入口 ---
   bool HandleEvent(ftxui::Event event);
@@ -135,10 +232,16 @@ class ReaderUi {
   void OpenAutoSpeedDialog(bool start_after_confirm);
   void HandleAutoSpeedInputKey(const ftxui::Event& event);
   void JumpToTocEntry(int index);
+  void ScrollTocBy(int delta);
+  void ScrollTocTo(bool bottom);
   bool HandleTocMouse(ftxui::Event& event);
   void UpdatePathSuggestions();
   void CompletePathSuggestion(int index);
   bool HandlePathSuggestionMouse(ftxui::Event& event);
+  void RecordHistoryEntry(const std::string& title,
+                          const std::string& value);
+  void SelectHistoryEntry(int index);
+  bool HandleHistoryMouse(ftxui::Event& event);
   TabSnapshot CaptureActiveTab() const;
   void SyncActiveTabSnapshot();
   void ApplyTabSnapshot(const TabSnapshot& snapshot);
@@ -164,17 +267,13 @@ class ReaderUi {
   ftxui::Element RenderLoading();
   ftxui::Element RenderArticle();
   ftxui::Element RenderError();
-  ftxui::Element RenderTocList(int width);
+  ftxui::Element RenderTocTitle();
+  ftxui::Element RenderTocList(int width, int height);
   ftxui::Element RenderPortraitTocOverlay();
   ftxui::Element RenderHelpModal();
   ftxui::Element RenderScaffold(const std::string& subtitle,
                                 ftxui::Element body,
                                 ftxui::Element hints);
-  ftxui::Element BuildArticleBody(int width,
-                                  int& line_count,
-                                  std::vector<int>& heading_lines,
-                                  std::vector<std::string>& heading_texts,
-                                  std::vector<int>& heading_levels) const;
   ftxui::Element TopBar(const std::string& subtitle) const;
 
   // --- 工具 ---
@@ -191,6 +290,7 @@ class ReaderUi {
   std::string initial_url_;
 
   ftxui::Component input_component_;
+  int input_cursor_position_ = 0;
   ftxui::Component component_;
   int page_selector_ = 0;  // Container::Tab 当前页：0..3 对应 Mode，4 = 帮助
 
@@ -198,10 +298,12 @@ class ReaderUi {
   ftxui::Component home_load_button_;
   ftxui::Component home_retry_service_button_;
   ftxui::Component home_help_button_;
+  ftxui::Component home_close_tab_button_;
   ftxui::Component home_quit_button_;
   // 加载中按钮
   ftxui::Component loading_cancel_button_;
   ftxui::Component loading_help_button_;
+  ftxui::Component loading_close_tab_button_;
   ftxui::Component loading_quit_button_;
   // 文章页按钮
   ftxui::Component article_scroll_up_button_;
@@ -214,6 +316,7 @@ class ReaderUi {
   ftxui::Component article_next_heading_button_;
   ftxui::Component article_reload_button_;
   ftxui::Component article_help_button_;
+  ftxui::Component article_close_tab_button_;
   ftxui::Component article_quit_button_;
   ftxui::Component article_auto_button_;
   ftxui::Component article_speed_button_;
@@ -230,6 +333,7 @@ class ReaderUi {
   ftxui::Component error_edit_button_;
   ftxui::Component error_home_button_;
   ftxui::Component error_help_button_;
+  ftxui::Component error_close_tab_button_;
   ftxui::Component error_quit_button_;
   // 帮助弹窗
   ftxui::Component help_close_button_;
@@ -264,12 +368,34 @@ class ReaderUi {
   std::string path_suggestion_input_;
   std::string path_suggestion_dir_;
 
+  std::vector<HistoryEntry> history_;
+  bool history_visible_ = false;
+  std::vector<ftxui::Box> history_boxes_;
+  int history_selected_ = 0;
+  int history_hover_index_ = -1;
+  bool history_icon_hover_ = false;
+  ftxui::Box history_toggle_box_{0, -1, 0, -1};
+
   core::Article article_;
   bool has_article_ = false;
   bool local_file_opened_ = false;
-  std::string formatted_text_;
   std::string local_file_path_;
   std::string save_error_;
+
+  std::unique_ptr<core::ArticleFile> local_file_;
+  std::vector<LocalChunkInfo> local_chunks_;
+  std::shared_ptr<LocalIndex> local_index_;
+  std::unordered_map<std::string, std::shared_ptr<LocalIndex>>
+      local_index_cache_;
+  std::vector<ViewLine> view_cache_lines_;
+  std::vector<ViewHeading> view_cache_headings_;
+  int view_layout_width_ = -1;
+  bool view_layout_dirty_ = true;
+  std::vector<std::pair<std::uint64_t, std::string>> chunk_cache_;
+  bool pending_progress_valid_ = false;
+  std::uint64_t pending_progress_chunk_ = 0;
+  std::uint32_t pending_progress_offset_ = 0;
+  int pending_progress_line_ = -1;
   core::Error last_error_;
   bool has_error_ = false;
   core::LoadProgress progress_;
@@ -293,6 +419,14 @@ class ReaderUi {
   std::vector<TocEntry> toc_entries_;
   std::vector<ftxui::Box> toc_item_boxes_;
   int toc_hover_index_ = -1;
+  int toc_scroll_top_ = 0;
+  int toc_visible_rows_ = 1;
+  bool toc_follow_current_ = true;
+  ftxui::Box toc_area_box_{0, -1, 0, -1};
+  ftxui::Box toc_top_box_{0, -1, 0, -1};
+  ftxui::Box toc_bottom_box_{0, -1, 0, -1};
+  bool toc_top_hover_ = false;
+  bool toc_bottom_hover_ = false;
   bool toc_visible_ = false;
   bool last_landscape_ = false;
   double auto_scroll_seconds_ = 5.0;

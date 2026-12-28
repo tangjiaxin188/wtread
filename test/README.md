@@ -74,3 +74,28 @@ diff -u test/fixtures/daringfireball-1/expected.html \
 - 图片/链接等属性的序列化方式可能和 jsdom 略有不同
 
 只要正文结构、标题、段落、列表、引用、代码块和大部分属性接近即可。
+
+## 生成超大 `.wtrd` 测试文件
+
+需要测试大文件打开、滚动、目录和进度保存时，可以运行：
+
+```bash
+# 默认在 test/output/large-test.wtrd 生成约 64 MiB 的测试文件
+test/gen_large_wtrd.sh
+
+# 指定大小（MiB）
+test/gen_large_wtrd.sh --size-mb 32
+
+# 指定输出路径和 chunk 大小
+test/gen_large_wtrd.sh --size-mb 100 \
+  --chunk-size 8192 \
+  --output test/output/big.wtrd
+
+# 直接用软件打开
+./zig-out/bin/wtread test/output/large-test.wtrd
+
+# 用完清理
+rm -f test/output/large-test.wtrd
+```
+
+脚本默认把文件写在 `test/output/`（该目录已被 `.gitignore` 忽略），不会往 `/tmp` 里丢临时文件。生成的内容包含新版格式标识、标题、中英文长段落、列表、引用、图片占位、分隔线和代码块。

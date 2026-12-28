@@ -351,9 +351,95 @@ Status appendLinesWithPrefixes(ChunkWriter& writer,
   return Status{};
 }
 
+bool startsWithText(std::string_view text, std::string_view prefix) {
+  return text.size() >= prefix.size() &&
+         text.substr(0, prefix.size()) == prefix;
+}
+
+bool paragraphLineNeedsEscape(std::string_view line) {
+  if (line.empty()) {
+    return false;
+  }
+  const char first = line[0];
+  if (first == '\\' || first == '#' || first == '`') {
+    return true;
+  }
+  if (startsWithText(line, "│ ") || startsWithText(line, "[图片") ||
+      startsWithText(line, "• ") || startsWithText(line, "◦ ")) {
+    return true;
+  }
+  if (static_cast<unsigned char>(line[0]) == 0xE2 &&
+      line.size() >= 3 &&
+      static_cast<unsigned char>(line[1]) == 0x94 &&
+      static_cast<unsigned char>(line[2]) == 0x80) {
+    // 以 ─ 开头，可能被识别成分隔线
+    return true;
+  }
+  std::size_t spaces = 0;
+  while (spaces < line.size() && line[spaces] == ' ') {
+    ++spaces;
+  }
+  if (spaces < line.size()) {
+    const std::string_view rest = line.substr(spaces);
+    if (startsWithText(rest, "• ") || startsWithText(rest, "◦ ")) {
+      return true;
+    }
+    std::size_t digits = 0;
+    while (digits < rest.size() && rest[digits] >= '0' &&
+           rest[digits] <= '9') {
+      ++digits;
+    }
+    if (digits > 0 && digits + 2 <= rest.size() && rest[digits] == '.' &&
+        rest[digits + 1] == ' ') {
+      return true;
+    }
+  }
+  return false;
+}
+
+Status appendEscapedParagraph(ChunkWriter& writer, std::string_view text) {
+  std::size_t start = 0;
+  bool first = true;
+  while (true) {
+    const std::size_t end = text.find('\n', start);
+    const std::size_t length =
+        (end == std::string_view::npos ? text.size() : end) - start;
+    const std::string_view line = text.substr(start, length);
+    if (!first) {
+      Status status = writer.append("\n");
+      if (!status) {
+        return status;
+      }
+    }
+    if (paragraphLineNeedsEscape(line)) {
+      Status status = writer.append("\\");
+      if (!status) {
+        return status;
+      }
+    }
+    if (!line.empty()) {
+      Status status = writer.append(line);
+      if (!status) {
+        return status;
+      }
+    }
+    first = false;
+    if (end == std::string_view::npos) {
+      break;
+    }
+    start = end + 1;
+  }
+  return Status{};
+}
+
 Status formatArticle(const Article& article, ChunkWriter& writer) {
   bool hasOutput = false;
   std::vector<std::uint32_t> orderedCounters;
+
+  Status headerStatus = writer.append("!wtread-fmt 2\n");
+  if (!headerStatus) {
+    return headerStatus;
+  }
 
   auto beginBlock = [&]() -> Status {
     if (hasOutput) {
@@ -368,8 +454,7 @@ Status formatArticle(const Article& article, ChunkWriter& writer) {
     }
 
     switch (block.type) {
-      case BlockType::Paragraph:
-      case BlockType::Heading: {
+      case BlockType::Paragraph: {
         const std::string text = normalizeNewlines(block.text);
         if (!hasVisibleText(text)) {
           break;
@@ -378,7 +463,39 @@ Status formatArticle(const Article& article, ChunkWriter& writer) {
         if (!status) {
           return status;
         }
-        status = writer.append(text);
+        status = appendEscapedParagraph(writer, text);
+        if (!status) {
+          return status;
+        }
+        hasOutput = true;
+        break;
+      }
+
+      case BlockType::Heading: {
+        const std::string text = normalizeNewlines(block.text);
+        if (!hasVisibleText(text)) {
+          break;
+        }
+        int level = block.level;
+        if (level < 1) {
+          level = 1;
+        } else if (level > 6) {
+          level = 6;
+        }
+        Status status = beginBlock();
+        if (!status) {
+          return status;
+        }
+        std::string marker(static_cast<std::size_t>(level), '#');
+        marker.push_back(' ');
+        status = writer.append(marker);
+        if (!status) {
+          return status;
+        }
+        // 标题内的换行会破坏标记结构，压成空格。
+        std::string oneLine = text;
+        std::replace(oneLine.begin(), oneLine.end(), '\n', ' ');
+        status = writer.append(oneLine);
         if (!status) {
           return status;
         }
@@ -415,7 +532,8 @@ Status formatArticle(const Article& article, ChunkWriter& writer) {
 
         const std::string indent(levelIndex * 2, ' ');
         const std::string firstPrefix = indent + marker;
-        const std::string continuationPrefix = indent + "  ";
+        // 续行显式加反斜杠，避免正文本身以列表标记开头时被误判。
+        const std::string continuationPrefix = indent + "  \\";
 
         Status status = beginBlock();
         if (!status) {
@@ -452,11 +570,39 @@ Status formatArticle(const Article& article, ChunkWriter& writer) {
         if (!hasVisibleText(text)) {
           break;
         }
+        std::size_t max_run = 0;
+        std::size_t run = 0;
+        for (char c : text) {
+          if (c == '`') {
+            ++run;
+            max_run = std::max(max_run, run);
+          } else {
+            run = 0;
+          }
+        }
+        const std::size_t fence_length = std::max<std::size_t>(3, max_run + 1);
+        const std::string fence(fence_length, '`');
         Status status = beginBlock();
         if (!status) {
           return status;
         }
+        status = writer.append(fence);
+        if (!status) {
+          return status;
+        }
+        status = writer.append("\n");
+        if (!status) {
+          return status;
+        }
         status = writer.append(text);
+        if (!status) {
+          return status;
+        }
+        status = writer.append("\n");
+        if (!status) {
+          return status;
+        }
+        status = writer.append(fence);
         if (!status) {
           return status;
         }
@@ -465,13 +611,21 @@ Status formatArticle(const Article& article, ChunkWriter& writer) {
       }
 
       case BlockType::Image: {
+        auto singleLine = [](std::string value) {
+          for (char& c : value) {
+            if (c == '\r' || c == '\n') {
+              c = ' ';
+            }
+          }
+          return value;
+        };
         std::string placeholder = "[图片";
         if (!block.alt.empty()) {
-          placeholder += ": " + block.alt;
+          placeholder += ": " + singleLine(block.alt);
         }
         placeholder += "]";
         if (!block.src.empty()) {
-          placeholder += " (" + block.src + ")";
+          placeholder += " (" + singleLine(block.src) + ")";
         }
         Status status = beginBlock();
         if (!status) {
