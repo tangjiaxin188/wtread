@@ -1,6 +1,6 @@
 .{
     .name = .wtread,
-    .version = "0.0.2-dev",
+    .version = "0.0.2",
     .fingerprint = 0x12a444ae2467563b,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{},
