@@ -43,6 +43,10 @@ const builtin = @import("builtin");
 // QuickJS 的 C 代码与应用 C++ 代码直接编译进同一个可执行文件，不再构建/安装
 // 单独的 FTXUI 库或头文件。
 //
+// 目标平台限制：
+//   - 不支持 musl target：系统 libcurl 通常是 glibc ABI，与 musl 链接会冲突；
+//     检测到 musl 时会直接退出并打印提示。
+//
 // 其他依赖：
 //   - libcurl：仅使用系统库（链接 -lcurl，不内嵌源码）；
 //   - nlohmann/json：内嵌于 nlohmann_json_embed/（仅头文件）；
@@ -125,6 +129,41 @@ fn addCxxRPaths(
         if (std.fs.path.dirname(lib)) |dir| {
             mod.addRPath(.{ .cwd_relative = dir });
         }
+    }
+}
+
+/// 按目标平台链接所需的系统库。
+/// - Windows / WASI / Android：系统 C 运行库已包含所需符号，不额外链接。
+/// - macOS / iOS 等 Darwin：libSystem 已包含 m / dl / pthread。
+/// - Linux（非 Android）：m、pthread、dl 通常需要显式链接。
+/// - FreeBSD / OpenBSD / NetBSD / DragonFly：只需显式链接 libm，
+///   dlopen 与 pthread 由 libc 提供。
+fn linkPlatformLibraries(
+    mod: *std.Build.Module,
+    target: std.Build.ResolvedTarget,
+) void {
+    const result = target.result;
+    const os_tag = result.os.tag;
+    const abi = result.abi;
+
+    if (os_tag == .windows or os_tag == .wasi or abi.isAndroid()) {
+        return;
+    }
+    if (os_tag.isDarwin()) {
+        return;
+    }
+    if (os_tag == .linux) {
+        mod.linkSystemLibrary("m", .{});
+        mod.linkSystemLibrary("pthread", .{});
+        mod.linkSystemLibrary("dl", .{});
+        return;
+    }
+    const is_bsd = switch (os_tag) {
+        .freebsd, .openbsd, .netbsd, .dragonfly => true,
+        else => false,
+    };
+    if (is_bsd) {
+        mod.linkSystemLibrary("m", .{});
     }
 }
 
@@ -273,6 +312,19 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
+    // 系统 libcurl 通常依赖 glibc；musl target 直接停止并给出明确提示。
+    if (target.result.abi.isMusl()) {
+        std.process.fatal(
+            \\wtread 不支持 musl 目标：
+            \\  HTTP 抓取依赖系统 libcurl，而系统 libcurl 通常由 glibc 编译，
+            \\  链接 musl target 会出现 libc/ABI 冲突。
+            \\  请使用 glibc 目标（例如 -Dtarget=x86_64-linux-gnu），
+            \\  或在实现不依赖 libcurl 的 HTTP 后端后再使用 musl。
+            ,
+            .{},
+        );
+    }
+
     const cxx_flags = cxxSourceFlags(b, dev_warnings);
 
     // ------------------------------------------------------------------------
@@ -332,18 +384,8 @@ pub fn build(b: *std.Build) void {
         app_mod.addCMacro("_WIN32_WINNT", "0x0601");
     }
 
-    // QuickJS 运行库依赖的系统库。
-    switch (target.result.os.tag) {
-        .windows, .wasi => {},
-        .linux, .freebsd, .netbsd, .openbsd, .dragonfly => {
-            app_mod.linkSystemLibrary("m", .{});
-            app_mod.linkSystemLibrary("pthread", .{});
-        },
-        else => {},
-    }
-    if (target.result.os.tag == .linux) {
-        app_mod.linkSystemLibrary("dl", .{});
-    }
+    // 按目标平台链接所需的系统库。
+    linkPlatformLibraries(app_mod, target);
 
     // C++ 源文件：内嵌 FTXUI + 应用。
     if (ftxui_source == .embed) {
@@ -443,17 +485,7 @@ pub fn build(b: *std.Build) void {
         if (quickjs_lib_dir.len != 0) test_mod.addLibraryPath(.{ .cwd_relative = quickjs_lib_dir });
         test_mod.linkSystemLibrary(quickjs_lib_name, .{});
     }
-    switch (target.result.os.tag) {
-        .windows, .wasi => {},
-        .linux, .freebsd, .netbsd, .openbsd, .dragonfly => {
-            test_mod.linkSystemLibrary("m", .{});
-            test_mod.linkSystemLibrary("pthread", .{});
-        },
-        else => {},
-    }
-    if (target.result.os.tag == .linux) {
-        test_mod.linkSystemLibrary("dl", .{});
-    }
+    linkPlatformLibraries(test_mod, target);
     // 测试支持直接传入 http(s) 地址，需要 libcurl。
     test_mod.linkSystemLibrary("curl", .{});
     test_mod.addCMacro("_GNU_SOURCE", "1");
