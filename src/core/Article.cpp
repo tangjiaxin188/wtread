@@ -191,10 +191,22 @@ Result<Article> buildArticle(const Json& root, std::string_view sourceUrl) {
 
 Result<Article> parseArticleJson(std::string jsonText,
                                  std::string_view sourceUrl) {
-  const Json root = Json::parse(jsonText.begin(), jsonText.end(), nullptr,
-                                /*allow_exceptions=*/false);
-  std::string().swap(jsonText);
-  return buildArticle(root, sourceUrl);
+  try {
+    const Json root = Json::parse(jsonText.begin(), jsonText.end(), nullptr,
+                                  /*allow_exceptions=*/false);
+    std::string().swap(jsonText);
+    return buildArticle(root, sourceUrl);
+  } catch (const nlohmann::json::exception& e) {
+    return Fail<Article>(
+        makeError(ErrorCode::JsonError, std::string("JSON error: ") + e.what()));
+  } catch (const std::exception& e) {
+    return Fail<Article>(makeError(
+        ErrorCode::Internal, std::string("unexpected JSON parse exception: ") +
+                                 e.what()));
+  } catch (...) {
+    return Fail<Article>(makeError(
+        ErrorCode::Internal, "unexpected unknown JSON parse exception"));
+  }
 }
 
 }  // namespace core

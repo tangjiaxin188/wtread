@@ -639,7 +639,11 @@ struct ReaderService::Impl {
   ~Impl() { shutdown(); }
 
   static void workerEntry(void* opaque) {
-    static_cast<Impl*>(opaque)->workerLoop();
+    try {
+      static_cast<Impl*>(opaque)->workerLoop();
+    } catch (...) {
+      // workerLoop 内部已有异常转换；这里兜底避免异常逃出线程导致 terminate。
+    }
   }
 
   void start() { worker.start(&Impl::workerEntry, this); }
@@ -696,13 +700,24 @@ void ReaderService::Impl::executeJob(Job job) {
   };
 
   Result<Article> result;
-  if (job.cancel && job.cancel->load(std::memory_order_relaxed)) {
-    result =
-        Fail<Article>(makeError(ErrorCode::Cancelled, "request cancelled"));
-    progress(LoadProgress{LoadStage::Failed, 0, 0, "request cancelled"});
-  } else {
-    result = executePipeline(config, assets, job.url, progress,
-                             job.cancel.get());
+  try {
+    if (job.cancel && job.cancel->load(std::memory_order_relaxed)) {
+      result =
+          Fail<Article>(makeError(ErrorCode::Cancelled, "request cancelled"));
+      progress(LoadProgress{LoadStage::Failed, 0, 0, "request cancelled"});
+    } else {
+      result = executePipeline(config, assets, job.url, progress,
+                               job.cancel.get());
+    }
+  } catch (const std::exception& e) {
+    result = Fail<Article>(makeError(
+        ErrorCode::Internal,
+        std::string("worker exception: ") + e.what()));
+    progress(LoadProgress{LoadStage::Failed, 0, 0, result.error->message});
+  } catch (...) {
+    result = Fail<Article>(
+        makeError(ErrorCode::Internal, "worker unknown exception"));
+    progress(LoadProgress{LoadStage::Failed, 0, 0, result.error->message});
   }
 
   if (job.onDone) {
