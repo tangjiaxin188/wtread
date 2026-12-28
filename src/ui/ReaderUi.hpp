@@ -232,6 +232,13 @@ class ReaderUi {
   void OpenAutoSpeedDialog(bool start_after_confirm);
   void HandleAutoSpeedInputKey(const ftxui::Event& event);
   void JumpToTocEntry(int index);
+  bool HandleTitleBarMouse(ftxui::Event& event);
+  void BeginTitleEdit();
+  void CancelTitleEdit();
+  void CommitTitleEdit();
+  std::string CurrentHistoryValue() const;
+  bool RenameCurrentOutputFile(const std::string& new_title,
+                               std::string& new_path);
   void ScrollTocBy(int delta);
   void ScrollTocTo(bool bottom);
   bool HandleTocMouse(ftxui::Event& event);
@@ -274,7 +281,7 @@ class ReaderUi {
   ftxui::Element RenderScaffold(const std::string& subtitle,
                                 ftxui::Element body,
                                 ftxui::Element hints);
-  ftxui::Element TopBar(const std::string& subtitle) const;
+  ftxui::Element TopBar(const std::string& subtitle);
 
   // --- 工具 ---
   double ScrollStep() const;
@@ -291,6 +298,15 @@ class ReaderUi {
 
   ftxui::Component input_component_;
   int input_cursor_position_ = 0;
+  ftxui::Component title_input_component_;
+  bool title_editing_ = false;
+  std::string title_edit_text_;
+  int title_edit_cursor_position_ = 0;
+  ftxui::Box topbar_title_box_{0, -1, 0, -1};
+  bool title_click_valid_ = false;
+  std::chrono::steady_clock::time_point last_title_click_time_{};
+  int last_title_click_x_ = -1;
+  int last_title_click_y_ = -1;
   ftxui::Component component_;
   int page_selector_ = 0;  // Container::Tab 当前页：0..3 对应 Mode，4 = 帮助
 

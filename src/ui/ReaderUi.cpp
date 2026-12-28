@@ -194,6 +194,28 @@ std::string ArticleFileNameFromUrl(const std::string& url) {
   return safe + ".wtrd";
 }
 
+std::string ArticleFileNameFromTitle(const std::string& title) {
+  std::string name = Trim(title);
+  if (EndsWith(ToLowerAscii(name), ".wtrd")) {
+    name.resize(name.size() - 5);
+  }
+  std::string safe;
+  safe.reserve(name.size());
+  for (unsigned char ch : name) {
+    const bool invalid =
+        ch == '/' || ch == '\\' || ch == ':' || ch == '*' || ch == '?' ||
+        ch == '"' || ch == '<' || ch == '>' || ch == '|' || ch < 0x20;
+    safe.push_back(invalid ? '_' : static_cast<char>(ch));
+  }
+  while (!safe.empty() && (safe.back() == ' ' || safe.back() == '.')) {
+    safe.pop_back();
+  }
+  if (safe.empty() || safe == "." || safe == "..") {
+    safe = "article";
+  }
+  return safe + ".wtrd";
+}
+
 std::filesystem::path ArticleSavePath(const std::string& url) {
   const std::string name = ArticleFileNameFromUrl(url);
   std::error_code error;
@@ -589,6 +611,13 @@ ReaderUi::ReaderUi(std::unique_ptr<core::ReaderService> service,
   };
   input_component_ = Input(&url_, option);
 
+  InputOption title_option;
+  title_option.placeholder = "输入新标题，Enter 保存，Esc 取消";
+  title_option.multiline = false;
+  title_option.cursor_position = &title_edit_cursor_position_;
+  title_option.on_enter = [this] { CommitTitleEdit(); };
+  title_input_component_ = Input(&title_edit_text_, title_option);
+
   // 每个模式独立一页按钮，避免隐藏按钮残留的 box 参与鼠标命中。
   // 保留鼠标 hover/click 效果；键盘操作仍然由外层快捷键处理。
   auto make_button = [this](Mode owner, const std::string& label,
@@ -742,6 +771,7 @@ ReaderUi::ReaderUi(std::unique_ptr<core::ReaderService> service,
       article_auto_button_,
       article_speed_button_,
       article_toc_button_,
+      title_input_component_,
   });
   Component error_page = Container::Horizontal({
       error_retry_button_,
@@ -1120,6 +1150,19 @@ bool ReaderUi::HandleEvent(Event event) {
     return true;
   }
 
+  if (title_editing_) {
+    if (event == Event::Escape) {
+      CancelTitleEdit();
+      return true;
+    }
+    if (event == Event::Return) {
+      CommitTitleEdit();
+      return true;
+    }
+    // 其余字符、退格、左右键交给标题输入框处理。
+    return false;
+  }
+
   if (event == Event::F1) {
     help_visible_ = true;
     return true;
@@ -1215,6 +1258,9 @@ bool ReaderUi::HandleEvent(Event event) {
     const Mouse::Button button = event.mouse().button;
     if (button == Mouse::WheelUp || button == Mouse::WheelDown) {
       ScrollMouse(std::move(event));
+      return true;
+    }
+    if (HandleTitleBarMouse(event)) {
       return true;
     }
     if (HandleTocMouse(event)) {
@@ -1836,6 +1882,213 @@ bool ReaderUi::HandleHistoryMouse(Event& event) {
   return over_toggle;
 }
 
+
+std::string ReaderUi::CurrentHistoryValue() const {
+  if (local_file_opened_ && !local_file_path_.empty()) {
+    return local_file_path_;
+  }
+  if (!article_.url.empty()) {
+    return article_.url;
+  }
+  return url_;
+}
+
+bool ReaderUi::HandleTitleBarMouse(Event& event) {
+  if (mode_ != Mode::Article || title_editing_ || !event.is_mouse()) {
+    return false;
+  }
+  const Mouse& mouse = event.mouse();
+  if (topbar_title_box_.x_min > topbar_title_box_.x_max ||
+      topbar_title_box_.y_min > topbar_title_box_.y_max ||
+      !topbar_title_box_.Contain(mouse.x, mouse.y)) {
+    return false;
+  }
+  if (mouse.button != Mouse::Left || mouse.motion != Mouse::Pressed) {
+    return false;
+  }
+  const auto now = std::chrono::steady_clock::now();
+  if (title_click_valid_ &&
+      now - last_title_click_time_ <= std::chrono::milliseconds(500) &&
+      std::abs(mouse.x - last_title_click_x_) <= 2 &&
+      std::abs(mouse.y - last_title_click_y_) <= 2) {
+    title_click_valid_ = false;
+    BeginTitleEdit();
+    return true;
+  }
+  last_title_click_time_ = now;
+  last_title_click_x_ = mouse.x;
+  last_title_click_y_ = mouse.y;
+  title_click_valid_ = true;
+  return true;
+}
+
+void ReaderUi::BeginTitleEdit() {
+  if (mode_ != Mode::Article) {
+    return;
+  }
+  title_editing_ = true;
+  title_edit_text_ = article_.title;
+  title_edit_cursor_position_ = static_cast<int>(title_edit_text_.size());
+  if (title_input_component_) {
+    title_input_component_->TakeFocus();
+  }
+  if (screen_ != nullptr) {
+    screen_->PostEvent(Event::Custom);
+  }
+}
+
+void ReaderUi::CancelTitleEdit() {
+  title_editing_ = false;
+  title_edit_text_.clear();
+  title_edit_cursor_position_ = 0;
+  if (screen_ != nullptr) {
+    screen_->PostEvent(Event::Custom);
+  }
+}
+
+bool ReaderUi::RenameCurrentOutputFile(const std::string& new_title,
+                                       std::string& new_path) {
+  new_path = local_file_path_;
+  if (local_file_path_.empty()) {
+    return false;
+  }
+  const std::filesystem::path old_path(local_file_path_);
+  std::error_code error;
+  if (!std::filesystem::is_regular_file(old_path, error)) {
+    return false;
+  }
+  const std::string filename = ArticleFileNameFromTitle(new_title);
+  const std::filesystem::path parent = old_path.parent_path();
+  std::filesystem::path target =
+      parent.empty() ? std::filesystem::path(filename) : parent / filename;
+  error.clear();
+  if (target == old_path) {
+    return false;
+  }
+  error.clear();
+  if (std::filesystem::exists(target, error) && !error) {
+    bool same_file = false;
+    std::error_code eq_error;
+    same_file = std::filesystem::equivalent(old_path, target, eq_error) &&
+                !eq_error;
+    if (same_file) {
+      return false;
+    }
+    std::string base = filename;
+    if (EndsWith(ToLowerAscii(base), ".wtrd")) {
+      base.resize(base.size() - 5);
+    }
+    for (int suffix = 2; suffix < 10000; ++suffix) {
+      const std::string candidate_name =
+          base + "-" + std::to_string(suffix) + ".wtrd";
+      const std::filesystem::path candidate =
+          parent.empty() ? std::filesystem::path(candidate_name)
+                         : parent / candidate_name;
+      std::error_code candidate_error;
+      if (!std::filesystem::exists(candidate, candidate_error) ||
+          candidate_error) {
+        target = candidate;
+        break;
+      }
+    }
+  }
+  error.clear();
+  std::filesystem::rename(old_path, target, error);
+  if (error) {
+    return false;
+  }
+  new_path = target.string();
+  local_file_path_ = new_path;
+
+  if (local_file_opened_ && local_file_) {
+    const std::filesystem::path old_fd_path = local_file_->path();
+    auto reopened = core::ArticleFile::open(target, /*writable=*/true);
+    if (reopened) {
+      local_file_ = std::move(*reopened.value);
+      auto cache_key_for = [](const std::filesystem::path& path) {
+        std::error_code abs_error;
+        const std::filesystem::path absolute =
+            std::filesystem::absolute(path, abs_error);
+        return (abs_error ? path : absolute).lexically_normal().string();
+      };
+      const std::string old_key = cache_key_for(old_fd_path);
+      const std::string new_key = cache_key_for(target);
+      auto it = local_index_cache_.find(old_key);
+      if (it != local_index_cache_.end()) {
+        auto index = it->second;
+        local_index_cache_.erase(it);
+        if (index) {
+          index->path = new_key;
+        }
+        local_index_cache_[new_key] = index;
+      }
+    }
+  }
+  return true;
+}
+
+void ReaderUi::CommitTitleEdit() {
+  if (!title_editing_) {
+    return;
+  }
+  const std::string new_title = Trim(title_edit_text_);
+  title_editing_ = false;
+  title_edit_text_.clear();
+  title_edit_cursor_position_ = 0;
+  if (new_title.empty() || new_title == article_.title) {
+    if (screen_ != nullptr) {
+      screen_->PostEvent(Event::Custom);
+    }
+    return;
+  }
+
+  const bool was_local = local_file_opened_;
+  const std::string old_history_value = CurrentHistoryValue();
+  const std::string old_path = local_file_path_;
+  article_.title = new_title;
+
+  std::string new_path = old_path;
+  const bool renamed =
+      !old_path.empty() && RenameCurrentOutputFile(new_title, new_path);
+
+  bool history_updated = false;
+  for (HistoryEntry& entry : history_) {
+    bool matches = entry.value == old_history_value;
+    if (!matches && was_local && !old_path.empty()) {
+      std::error_code entry_error;
+      std::error_code old_error;
+      const std::filesystem::path entry_path =
+          std::filesystem::absolute(entry.value, entry_error);
+      const std::filesystem::path old_abs =
+          std::filesystem::absolute(old_path, old_error);
+      if (!entry_error && !old_error) {
+        matches = entry_path.lexically_normal() ==
+                  old_abs.lexically_normal();
+      }
+    }
+    if (matches) {
+      entry.title = new_title;
+      if (was_local && renamed) {
+        entry.value = new_path;
+      }
+      history_updated = true;
+    }
+  }
+  if (!history_updated) {
+    const std::string value =
+        (was_local && !new_path.empty()) ? new_path : old_history_value;
+    if (!value.empty()) {
+      RecordHistoryEntry(new_title, value);
+    }
+  }
+
+  InvalidateViewLayout();
+  SyncActiveTabSnapshot();
+  SaveHistory();
+  if (screen_ != nullptr) {
+    screen_->PostEvent(Event::Custom);
+  }
+}
 bool ReaderUi::HandlePathSuggestionMouse(Event& event) {
   if (!path_suggestions_visible_ || !event.is_mouse()) {
     return false;
@@ -2668,16 +2921,27 @@ ftxui::Element ReaderUi::RenderApp() {
   return base;
 }
 
-ftxui::Element ReaderUi::TopBar(const std::string& subtitle) const {
+ftxui::Element ReaderUi::TopBar(const std::string& subtitle) {
+  topbar_title_box_ = Box{0, -1, 0, -1};
   const auto [term_w, term_h] = TermSize();
   (void)term_h;
-  const std::string sub =
-      TruncateToWidth(subtitle, std::max(0, term_w - 14));
   Elements row;
   row.push_back(text(" wtread ") | bold | color(Color::Black) |
                 bgcolor(Color::Cyan));
+  if (title_editing_) {
+    row.push_back(text(" 标题 ") | bold | color(Color::Yellow));
+    row.push_back(title_input_component_->Render() | flex);
+    return hbox(std::move(row));
+  }
+  const std::string sub =
+      TruncateToWidth(subtitle, std::max(0, term_w - 14));
   if (!sub.empty()) {
-    row.push_back(text(" " + sub) | color(Color::GrayLight) | flex);
+    Element title_element =
+        text(" " + sub) | color(Color::GrayLight) | flex;
+    if (mode_ == Mode::Article) {
+      title_element |= reflect(topbar_title_box_);
+    }
+    row.push_back(std::move(title_element));
   } else {
     row.push_back(filler());
   }
@@ -3568,8 +3832,22 @@ void ReaderUi::EnsureViewLayout(int width) {
         cached->second->have_mtime == have_mtime &&
         (!have_mtime || cached->second->mtime == mtime)) {
       local_index_ = cached->second;
-      view_cache_lines_ = local_index_->header_lines;
-      view_cache_headings_ = local_index_->headings;
+      if (local_index_->body_rows == 0 && local_index_->lines.empty()) {
+        append_inline(ViewKind::Meta, "（空文件）", 0, false, 0, false, 0);
+      }
+      const int fresh_header_rows =
+          static_cast<int>(view_cache_lines_.size());
+      const int old_header_rows =
+          static_cast<int>(local_index_->header_lines.size());
+      const int header_delta = fresh_header_rows - old_header_rows;
+      view_cache_headings_.clear();
+      view_cache_headings_.reserve(local_index_->headings.size());
+      for (ViewHeading heading : local_index_->headings) {
+        heading.line = std::max(0, heading.line + header_delta);
+        view_cache_headings_.push_back(std::move(heading));
+      }
+      local_index_->header_lines = view_cache_lines_;
+      local_index_->headings = view_cache_headings_;
       local_chunks_ = local_index_->chunks;
       resolve_pending(*local_index_);
       return;
