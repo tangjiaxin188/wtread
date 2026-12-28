@@ -496,6 +496,37 @@ bool StartsWithView(std::string_view text, std::string_view prefix) {
          text.substr(0, prefix.size()) == prefix;
 }
 
+std::string FormatImageText(std::string_view content) {
+  constexpr std::string_view kPrefix = "[图片";
+  if (!StartsWithView(content, kPrefix)) {
+    return std::string(content);
+  }
+  const std::size_t close = content.find(']');
+  if (close == std::string_view::npos || close < kPrefix.size()) {
+    return std::string(content);
+  }
+  std::string alt =
+      Trim(std::string(content.substr(kPrefix.size(), close - kPrefix.size())));
+  if (alt.rfind(": ", 0) == 0) {
+    alt.erase(0, 2);
+  }
+  std::string rest = Trim(std::string(content.substr(close + 1)));
+  std::string src;
+  if (rest.size() >= 2 && rest.front() == '(' && rest.back() == ')') {
+    src = rest.substr(1, rest.size() - 2);
+  } else if (!rest.empty()) {
+    return std::string(content);
+  }
+  std::string out = "▣ 图片";
+  if (!alt.empty()) {
+    out += "：" + alt;
+  }
+  if (!src.empty()) {
+    out += " (" + src + ")";
+  }
+  return out;
+}
+
 bool IsSeparatorLine(std::string_view line) {
   if (line.empty() || line.size() % 3 != 0) {
     return false;
@@ -508,6 +539,23 @@ bool IsSeparatorLine(std::string_view line) {
     }
   }
   return true;
+}
+
+bool HasSupportedFormattedBody(core::ArticleFile& file) {
+  auto firstChunk = file.readChunk(0);
+  if (!firstChunk) {
+    return false;
+  }
+  constexpr std::string_view kMagic = "!wtread-fmt 2\n";
+  const std::string& text = firstChunk.value->text;
+  return text.size() >= kMagic.size() &&
+         text.compare(0, kMagic.size(), kMagic) == 0;
+}
+
+core::Error UnsupportedFormattedBodyError() {
+  return core::makeError(
+      core::ErrorCode::Internal,
+      "不支持的 .wtrd 正文格式：缺少 !wtread-fmt 2 标头，请重新生成文件");
 }
 
 int ListMarkerWidth(bool ordered, int ordinal) {
@@ -599,8 +647,7 @@ ReaderUi::ReaderUi(std::unique_ptr<core::ReaderService> service,
     auto_scroll_seconds_ = auto_scroll_seconds;
   }
   InputOption option;
-  option.placeholder =
-      "https://example.com/article 或 /path/to/article.wtrd";
+  option.placeholder = "网址或 .wtrd 路径";
   option.multiline = false;
   option.cursor_position = &input_cursor_position_;
   option.on_enter = [this] { OnUrlEnter(); };
@@ -996,6 +1043,7 @@ void ReaderUi::ProcessAsyncEvents() {
         InvalidateViewLayout();
         if (!article_.url.empty()) {
           url_ = article_.url;
+          input_cursor_position_ = static_cast<int>(url_.size());
         }
 
         const std::string cache_url =
@@ -1405,6 +1453,7 @@ void ReaderUi::StartLoad(std::string raw_url) {
   const std::string trimmed = Trim(std::move(raw_url));
   if (trimmed.empty()) {
     status_message_ = "请输入 URL 或本地 .wtrd 文件路径";
+    input_cursor_position_ = static_cast<int>(url_.size());
     mode_ = Mode::Home;
     return;
   }
@@ -1449,6 +1498,7 @@ void ReaderUi::StartLoad(std::string raw_url) {
   if (!service_) {
     status_message_ =
         "在线阅读服务不可用（可按 Ctrl+R 重试）；仍可输入本地 .wtrd 文件路径";
+    input_cursor_position_ = static_cast<int>(url_.size());
     mode_ = Mode::Home;
     return;
   }
@@ -1456,6 +1506,7 @@ void ReaderUi::StartLoad(std::string raw_url) {
   std::string target = NormalizeInputUrl(trimmed);
   if (target.empty()) {
     status_message_ = "请输入有效的 URL（例如 https://example.com/article）";
+    input_cursor_position_ = static_cast<int>(url_.size());
     mode_ = Mode::Home;
     return;
   }
@@ -1523,6 +1574,25 @@ void ReaderUi::OpenLocalFile(const std::filesystem::path& path) {
     last_error_ = error;
     has_error_ = true;
     url_ = path.string();
+    input_cursor_position_ = static_cast<int>(url_.size());
+    local_file_opened_ = false;
+    local_file_.reset();
+    local_file_path_.clear();
+    save_error_.clear();
+    status_message_.clear();
+    input_return_ = InputReturn::Home;
+    mode_ = Mode::Error;
+    InvalidateViewLayout();
+    SyncActiveTabSnapshot();
+    SaveHistory();
+    return;
+  }
+
+  if (!HasSupportedFormattedBody(**opened.value)) {
+    last_error_ = UnsupportedFormattedBodyError();
+    has_error_ = true;
+    url_ = path.string();
+    input_cursor_position_ = static_cast<int>(url_.size());
     local_file_opened_ = false;
     local_file_.reset();
     local_file_path_.clear();
@@ -2199,7 +2269,7 @@ void ReaderUi::ApplyTabSnapshot(const TabSnapshot& snapshot) {
   pending_progress_line_ = -1;
   if (local_file_opened_ && !local_file_path_.empty()) {
     auto opened = core::ArticleFile::open(local_file_path_, /*writable=*/true);
-    if (opened) {
+    if (opened && HasSupportedFormattedBody(**opened.value)) {
       local_file_ = std::move(*opened.value);
       auto progress = local_file_->readProgress();
       if (progress && (progress.value->chunkIndex != 0 ||
@@ -2208,6 +2278,16 @@ void ReaderUi::ApplyTabSnapshot(const TabSnapshot& snapshot) {
         pending_progress_chunk_ = progress.value->chunkIndex;
         pending_progress_offset_ = progress.value->offsetInChunk;
       }
+    } else if (opened) {
+      local_file_opened_ = false;
+      local_file_.reset();
+      mode_ = Mode::Error;
+      last_error_ = UnsupportedFormattedBodyError();
+      has_error_ = true;
+      status_message_.clear();
+      input_return_ = InputReturn::Home;
+      url_ = local_file_path_;
+      input_cursor_position_ = static_cast<int>(url_.size());
     }
   }
   InvalidateViewLayout();
@@ -2302,7 +2382,7 @@ std::string ReaderUi::ActiveTabTitle() const {
 bool ReaderUi::LoadSnapshotFromFile(TabSnapshot& snapshot,
                                     const std::filesystem::path& path) const {
   auto opened = core::ArticleFile::open(path, /*writable=*/false);
-  if (!opened) {
+  if (!opened || !HasSupportedFormattedBody(**opened.value)) {
     return false;
   }
   const core::ArticleMetadata& metadata = (*opened.value)->metadata();
@@ -3220,25 +3300,40 @@ ftxui::Element ReaderUi::RenderLoading() {
   items.push_back(text("阶段：" + StageLabel(progress_.stage)) | bold |
                   color(Color::CyanLight));
 
-  if (progress_.bytesReceived > 0 || progress_.bytesTotal > 0) {
+  if (progress_.bytesTotal > 0) {
     std::string bytes = "已接收 " + FormatBytes(progress_.bytesReceived);
-    if (progress_.bytesTotal > 0) {
-      const double ratio =
-          std::clamp(static_cast<double>(progress_.bytesReceived) /
-                         static_cast<double>(progress_.bytesTotal),
-                     0.0, 1.0);
-      bytes += " / " + FormatBytes(progress_.bytesTotal);
-      bytes += " (" +
-               std::to_string(static_cast<int>(std::lround(ratio * 100.0))) +
-               "%)";
-      items.push_back(text(bytes) | color(Color::GrayLight));
-      items.push_back(gauge(static_cast<float>(ratio)) |
-                      color(Color::CyanLight));
+    const double ratio =
+        std::clamp(static_cast<double>(progress_.bytesReceived) /
+                       static_cast<double>(progress_.bytesTotal),
+                   0.0, 1.0);
+    bytes += " / " + FormatBytes(progress_.bytesTotal);
+    bytes += " (" +
+             std::to_string(static_cast<int>(std::lround(ratio * 100.0))) +
+             "%)";
+    items.push_back(text(bytes) | color(Color::GrayLight));
+    items.push_back(gauge(static_cast<float>(ratio)) |
+                    color(Color::CyanLight));
+  } else if (progress_.bytesReceived > 0 ||
+             progress_.stage == core::LoadStage::Fetching) {
+    if (progress_.bytesReceived > 0) {
+      items.push_back(text("已接收 " + FormatBytes(progress_.bytesReceived) +
+                           "（总大小未知）") |
+                      color(Color::GrayLight));
     } else {
-      items.push_back(text(bytes) | color(Color::GrayLight));
+      items.push_back(text("等待服务器响应…") | color(Color::GrayLight));
     }
-  } else if (progress_.stage == core::LoadStage::Fetching) {
-    items.push_back(text("等待服务器响应…") | color(Color::GrayLight));
+    // 总大小未知（例如响应经过压缩）时显示来回扫动的进度条。
+    const int step = static_cast<int>(spinner_index_ % kSpinnerCount);
+    const int period = static_cast<int>(kSpinnerCount) * 2;
+    const int position = step * 2;
+    const int triangular =
+        position <= static_cast<int>(kSpinnerCount) ? position
+                                                    : period - position;
+    const double fill =
+        0.1 + 0.8 * static_cast<double>(triangular) /
+                  static_cast<double>(kSpinnerCount);
+    items.push_back(gauge(static_cast<float>(std::clamp(fill, 0.0, 1.0))) |
+                    color(Color::CyanLight));
   }
 
   if (!progress_.message.empty()) {
@@ -3444,7 +3539,10 @@ ftxui::Element ReaderUi::RenderViewLine(const ViewLine& line) {
           (line.level <= 1)
               ? Color::CyanLight
               : (line.level == 2 ? Color::Yellow : Color::White);
-      return text(prefix + content) | bold | color(heading_color);
+      return hbox({
+          text(prefix) | bold | color(heading_color),
+          text(content) | bold | color(heading_color) | xflex,
+      });
     }
     case ViewKind::Paragraph:
       return text(prefix + content);
@@ -3458,10 +3556,77 @@ ftxui::Element ReaderUi::RenderViewLine(const ViewLine& line) {
           text(prefix) | color(Color::Yellow),
           text(content) | italic | color(Color::GrayLight),
       });
+    case ViewKind::CodeTop: {
+      const int box_width = std::max(1, view_layout_width_);
+      const int left_width = string_width("╭─");
+      const int label_width = string_width(" 代码 ");
+      const int fill = std::max(0, box_width - left_width - label_width - 1);
+      std::string dashes;
+      dashes.reserve(static_cast<std::size_t>(fill) * 3);
+      for (int i = 0; i < fill; ++i) {
+        dashes += "─";
+      }
+      return hbox({
+          text("╭─") | color(Color::GrayDark),
+          text(" 代码 ") | bold | color(Color::CyanLight),
+          text(dashes + "╮") | color(Color::GrayDark),
+      });
+    }
+    case ViewKind::CodeBottom:
+    case ViewKind::ImageBottom: {
+      const int box_width = std::max(1, view_layout_width_);
+      std::string line_text = "╰";
+      const int fill = std::max(0, box_width - 2);
+      for (int i = 0; i < fill; ++i) {
+        line_text += "─";
+      }
+      line_text += "╯";
+      return text(line_text) | color(Color::GrayDark);
+    }
+    case ViewKind::ImageTop: {
+      const int box_width = std::max(1, view_layout_width_);
+      std::string line_text = "╭";
+      const int fill = std::max(0, box_width - 2);
+      for (int i = 0; i < fill; ++i) {
+        line_text += "─";
+      }
+      line_text += "╮";
+      return text(line_text) | color(Color::GrayDark);
+    }
     case ViewKind::Code:
-      return text(prefix + content) | color(Color::GrayLight);
-    case ViewKind::Image:
-      return text(prefix + content) | dim | italic;
+    case ViewKind::Image: {
+      const int box_width = std::max(1, view_layout_width_);
+      const int inner_width = std::max(1, box_width - 4);
+      std::string body_text =
+          line.kind == ViewKind::Image ? FormatImageText(content) : content;
+      Element body = text(body_text) | color(Color::GrayLight) |
+                     size(WIDTH, EQUAL, inner_width);
+      return hbox({
+          text("│ ") | color(Color::GrayDark),
+          std::move(body),
+          text(" │") | color(Color::GrayDark),
+      });
+    }
+    case ViewKind::ImageTitle:
+    case ViewKind::ImageAlt:
+    case ViewKind::ImageSrc: {
+      const int box_width = std::max(1, view_layout_width_);
+      const int inner_width = std::max(1, box_width - 4);
+      Element body;
+      if (line.kind == ViewKind::ImageTitle) {
+        body = text("▣ 图片") | bold | color(Color::CyanLight);
+      } else if (line.kind == ViewKind::ImageAlt) {
+        body = text(content) | italic | color(Color::GrayLight);
+      } else {
+        body = text(content) | dim;
+      }
+      body |= size(WIDTH, EQUAL, inner_width);
+      return hbox({
+          text("│ ") | color(Color::GrayDark),
+          std::move(body),
+          text(" │") | color(Color::GrayDark),
+      });
+    }
     case ViewKind::Separator:
     case ViewKind::Gap:
       break;
@@ -3612,6 +3777,12 @@ void ReaderUi::EnsureViewLayout(int width) {
   auto pushGap = [&]() {
     ViewLine line;
     line.kind = ViewKind::Gap;
+    view_cache_lines_.push_back(std::move(line));
+  };
+
+  auto pushDecoration = [&](ViewKind kind) {
+    ViewLine line;
+    line.kind = kind;
     view_cache_lines_.push_back(std::move(line));
   };
 
@@ -3889,6 +4060,13 @@ void ReaderUi::EnsureViewLayout(int width) {
       line.rows = 1;
       push_local(std::move(line));
     };
+    auto push_local_decoration = [&](ViewKind kind) {
+      LocalDocLine line;
+      line.kind = kind;
+      line.from_file = false;
+      line.rows = 1;
+      push_local(std::move(line));
+    };
     auto append_local_text = [&](ViewKind kind, std::string_view text,
                                  std::uint64_t stream_start, int indent,
                                  bool marker, int level, bool ordered,
@@ -3915,7 +4093,6 @@ void ReaderUi::EnsureViewLayout(int width) {
     bool in_code = false;
     bool last_was_list = false;
     bool had_body = false;
-    bool format_v2 = false;
     bool first_logical_line = true;
     std::size_t fence_length = 0;
 
@@ -3937,7 +4114,6 @@ void ReaderUi::EnsureViewLayout(int width) {
       if (first_logical_line) {
         first_logical_line = false;
         if (line == "!wtread-fmt 2") {
-          format_v2 = true;
           return;
         }
       }
@@ -3947,9 +4123,10 @@ void ReaderUi::EnsureViewLayout(int width) {
             length == fence_length) {
           in_code = false;
           fence_length = 0;
+          push_local_decoration(ViewKind::CodeBottom);
           return;
         }
-        append_local_text(ViewKind::Code, line, line_start, 1, false, 0,
+        append_local_text(ViewKind::Code, line, line_start, 4, false, 0,
                           false, 0);
         had_body = true;
         last_was_list = false;
@@ -3961,6 +4138,7 @@ void ReaderUi::EnsureViewLayout(int width) {
           in_code = true;
           fence_length = length;
           last_was_list = false;
+          push_local_decoration(ViewKind::CodeTop);
           return;
         }
       }
@@ -3969,7 +4147,7 @@ void ReaderUi::EnsureViewLayout(int width) {
         last_was_list = false;
         return;
       }
-      if (format_v2 && line[0] == '\\') {
+      if (line[0] == '\\') {
         append_local_text(ViewKind::Paragraph, line.substr(1),
                           line_start + 1, 0, false, 0, false, 0);
         had_body = true;
@@ -4059,7 +4237,7 @@ void ReaderUi::EnsureViewLayout(int width) {
       }
       if (last_was_list && spaces >= 2 && spaces < line.size()) {
         std::size_t content_offset = spaces;
-        if (format_v2 && line[content_offset] == '\\') {
+        if (line[content_offset] == '\\') {
           ++content_offset;
         }
         append_local_text(ViewKind::ListItem, line.substr(content_offset),
@@ -4072,8 +4250,50 @@ void ReaderUi::EnsureViewLayout(int width) {
       last_was_list = false;
 
       if (StartsWithView(line, "[图片")) {
-        append_local_text(ViewKind::Image, line, line_start, 0, false, 0,
-                          false, 0);
+        push_local_decoration(ViewKind::ImageTop);
+        push_local_decoration(ViewKind::ImageTitle);
+        constexpr std::string_view kImagePrefix = "[图片";
+        const std::size_t close = line.find(']');
+        bool parsed = false;
+        if (close != std::string_view::npos &&
+            close >= kImagePrefix.size()) {
+          std::size_t alt_start = kImagePrefix.size();
+          const std::size_t alt_end = close;
+          if (alt_start + 2 <= alt_end && line[alt_start] == ':' &&
+              line[alt_start + 1] == ' ') {
+            alt_start += 2;
+          }
+          if (alt_start < alt_end) {
+            append_local_text(
+                ViewKind::ImageAlt,
+                line.substr(alt_start, alt_end - alt_start),
+                line_start + alt_start, 4, false, 0, false, 0);
+          }
+          std::size_t src_start = close + 1;
+          while (src_start < line.size() && line[src_start] == ' ') {
+            ++src_start;
+          }
+          if (src_start == line.size()) {
+            parsed = true;
+          } else if (src_start + 1 < line.size() &&
+                     line[src_start] == '(' && line.back() == ')') {
+            const std::size_t src_content_start = src_start + 1;
+            const std::size_t src_content_end = line.size() - 1;
+            if (src_content_start < src_content_end) {
+              append_local_text(
+                  ViewKind::ImageSrc,
+                  line.substr(src_content_start,
+                              src_content_end - src_content_start),
+                  line_start + src_content_start, 4, false, 0, false, 0);
+            }
+            parsed = true;
+          }
+        }
+        if (!parsed) {
+          append_local_text(ViewKind::Image, line, line_start, 4, false, 0,
+                            false, 0);
+        }
+        push_local_decoration(ViewKind::ImageBottom);
         had_body = true;
         return;
       }
@@ -4210,18 +4430,25 @@ void ReaderUi::EnsureViewLayout(int width) {
                           0, false, 0);
         break;
       case core::BlockType::Code:
+        pushDecoration(ViewKind::CodeTop);
         append_block_text(ViewKind::Code, static_cast<int>(block_index),
-                          block.text, 1, false, 0, false, 0);
+                          block.text, 4, false, 0, false, 0);
+        pushDecoration(ViewKind::CodeBottom);
         break;
       case core::BlockType::Image: {
-        std::string placeholder = "▣ 图片";
+        pushDecoration(ViewKind::ImageTop);
+        pushDecoration(ViewKind::ImageTitle);
         if (!block.alt.empty()) {
-          placeholder += "：" + block.alt;
+          append_block_text(ViewKind::ImageAlt,
+                            static_cast<int>(block_index), block.alt, 4,
+                            false, 0, false, 0);
         }
         if (!block.src.empty()) {
-          placeholder += " (" + block.src + ")";
+          append_block_text(ViewKind::ImageSrc,
+                            static_cast<int>(block_index), block.src, 4,
+                            false, 0, false, 0);
         }
-        append_inline(ViewKind::Image, placeholder, 0, false, 0, false, 0);
+        pushDecoration(ViewKind::ImageBottom);
         break;
       }
       case core::BlockType::Separator: {

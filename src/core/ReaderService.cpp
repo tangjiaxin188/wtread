@@ -27,7 +27,7 @@
 
 #include "HttpFetcher.hpp"
 #include "TextDecode.hpp"
-#include "curl_impl.hpp"
+#include "HttpBackend.hpp"
 
 #if !defined(_WIN32)
 #include <pthread.h>
@@ -785,11 +785,10 @@ Result<std::unique_ptr<ReaderService>> ReaderService::create() {
 }
 
 Result<std::unique_ptr<ReaderService>> ReaderService::create(CoreConfig config) {
-  try {
-    (void)curl::Global::acquire();
-  } catch (const std::exception& e) {
+  Status backend_status = http_backend::init();
+  if (!backend_status) {
     return Fail<std::unique_ptr<ReaderService>>(
-        makeError(ErrorCode::CurlInitFailed, e.what()));
+        std::move(*backend_status.error));
   }
 
   auto jsDir = locateJsDir(config.jsDir);

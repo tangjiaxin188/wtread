@@ -13,6 +13,13 @@ const builtin = @import("builtin");
 //       开启 FTXUI/应用 C++ 源码的严格警告集合并把警告当作错误（-Werror），
 //       默认 false。该选项不影响 QuickJS 的 C 源码。
 //
+//   zig build -Dcurl=lib|cli
+//       HTTP 抓取后端（默认 auto）：
+//         lib  使用系统 libcurl（链接 -lcurl，需要 curl 开发库）；
+//         cli  运行时调用命令行 curl，不链接 libcurl，适合 musl 静态/交叉构建。
+//         auto 目标为 musl 且不是“原生 musl 宿主 + 未显式指定 target”时选 cli，
+//         其余情况选 lib。
+//
 //   zig build -Dshared=true|false
 //       是否使用系统共享 libc++ 动态链接（默认 false，使用 Zig 自带静态 libc++）。
 //       shared=true 时必须提供绝对路径：
@@ -168,7 +175,7 @@ fn linkPlatformLibraries(
 }
 
 /// 所有 C++ 翻译单元共用的编译参数。
-fn cxxSourceFlags(b: *std.Build, dev_warnings: bool) []const []const u8 {
+fn cxxSourceFlags(b: *std.Build, dev_warnings: bool, is_musl: bool) []const []const u8 {
     const allocator = b.allocator;
     var flags: std.ArrayList([]const u8) = .empty;
     const cxx_flag = b.fmt("-std={s}", .{AppConfig.cxx_std});
@@ -189,6 +196,11 @@ fn cxxSourceFlags(b: *std.Build, dev_warnings: bool) []const []const u8 {
             "-Wshadow",
             "-Wunused",
         }) catch @panic("OOM");
+        if (is_musl) {
+            // musl 的 sys/poll.h 兼容头会触发 FTXUI 的 #warning；不改上游源码，
+            // musl 目标下保留警告但不因该兼容提示中断 -Werror 构建。
+            flags.append(allocator, "-Wno-error=cpp") catch @panic("OOM");
+        }
     }
     return flags.toOwnedSlice(allocator) catch @panic("OOM");
 }
@@ -292,6 +304,7 @@ pub fn build(b: *std.Build) void {
     const quickjs_lib_dir = b.option([]const u8, "quickjs-lib-dir", "System QuickJS library directory") orelse "";
     const quickjs_lib_name = b.option([]const u8, "quickjs-lib-name", "System QuickJS library name") orelse "qjs";
     const readability_dir = b.option([]const u8, "readability-dir", "System readability JS directory") orelse "/usr/share/readability";
+    const curl_option = b.option([]const u8, "curl", "HTTP backend: lib or cli (default: auto)") orelse "";
 
     var cxx_config: ?CxxConfig = null;
     if (shared) {
@@ -311,21 +324,52 @@ pub fn build(b: *std.Build) void {
 
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-
-    // 仅阻止从非 musl 宿主交叉编译到 musl target（系统 libcurl 是 glibc ABI）。
-    // Alpine 等原生 musl 系统可以安装 curl-dev 后直接构建。
-    if (target.result.abi.isMusl() and !b.graph.host.result.abi.isMusl()) {
+    const explicit_target = b.user_input_options.get("target") != null;
+    if (curl_option.len != 0 and
+        !std.mem.eql(u8, curl_option, "lib") and
+        !std.mem.eql(u8, curl_option, "cli")) {
         std.process.fatal(
-            \\wtread 暂不支持从非 musl 宿主交叉编译到 musl target：
+            "invalid -Dcurl={s}; expected 'lib' or 'cli'",
+            .{curl_option},
+        );
+    }
+
+    const host_native_musl =
+        builtin.os.tag == .linux and builtin.abi.isMusl();
+    const target_musl = target.result.abi.isMusl();
+    var use_cli_curl = false;
+    if (std.mem.eql(u8, curl_option, "cli")) {
+        use_cli_curl = true;
+    } else if (std.mem.eql(u8, curl_option, "lib")) {
+        use_cli_curl = false;
+    } else if (target_musl) {
+        // 原生 musl 宿主在没有显式指定 target 时继续用系统 musl libcurl；
+        // 非 musl 宿主交叉到 musl，或用户显式指定 target 时使用 CLI 后端。
+        use_cli_curl = !(host_native_musl and !explicit_target);
+    }
+    if (use_cli_curl and
+        (target.result.os.tag == .windows or target.result.os.tag == .wasi)) {
+        std.process.fatal(
+            "-Dcurl=cli only supports POSIX targets, got {s}",
+            .{@tagName(target.result.os.tag)},
+        );
+    }
+
+    // 使用 libcurl 时，阻止从非 musl 宿主交叉编译到 musl target（系统 libcurl 是 glibc ABI）。
+    // CLI curl 后端不链接 libcurl，可用于 musl 交叉/静态构建。
+    if (!use_cli_curl and target_musl and
+        !b.graph.host.result.abi.isMusl()) {
+        std.process.fatal(
+            \\wtread 使用 libcurl 后端时暂不支持从非 musl 宿主交叉编译到 musl target：
             \\  系统 libcurl 通常是宿主 glibc ABI，与 musl target 链接会发生 libc/ABI 冲突。
-            \\  如果是在 Alpine 等 musl 系统上原生构建，请先安装 curl-dev，然后直接运行 zig build；
-            \\  在 glibc 宿主上请使用 glibc target（例如 -Dtarget=x86_64-linux-gnu）。
+            \\  请改用 -Dcurl=cli 使用命令行 curl 后端；或使用 glibc target，
+            \\  或在 Alpine 等原生 musl 系统上安装 curl-dev 后直接运行 zig build。
             ,
             .{},
         );
     }
 
-    const cxx_flags = cxxSourceFlags(b, dev_warnings);
+    const cxx_flags = cxxSourceFlags(b, dev_warnings, target.result.abi.isMusl());
 
     // ------------------------------------------------------------------------
     // 唯一的编译目标：可执行文件 wtread
@@ -367,8 +411,12 @@ pub fn build(b: *std.Build) void {
     }
     // nlohmann/json：内嵌单头文件。
     app_mod.addIncludePath(b.path("nlohmann_json_embed/include"));
-    // libcurl：只允许使用系统库。
-    app_mod.linkSystemLibrary("curl", .{});
+    // HTTP 后端：libcurl 链接系统库；cli 后端不链接 libcurl。
+    if (use_cli_curl) {
+        app_mod.addCMacro("WTREAD_HTTP_BACKEND_CLI_CURL", "1");
+    } else {
+        app_mod.linkSystemLibrary("curl", .{});
+    }
     if (readability_source == .system) {
         // 供应用在运行时定位系统 readability JS 文件。
         app_mod.addCMacro("WTREAD_READABILITY_DIR", b.fmt("\"{s}\"", .{readability_dir}));
@@ -398,6 +446,13 @@ pub fn build(b: *std.Build) void {
     app_mod.addCSourceFiles(.{
         .root = b.path("src"),
         .files = &app_sources,
+        .flags = cxx_flags,
+    });
+    app_mod.addCSourceFile(.{
+        .file = b.path(if (use_cli_curl)
+            "src/core/HttpBackendCliCurl.cpp"
+        else
+            "src/core/HttpBackendLibcurl.cpp"),
         .flags = cxx_flags,
     });
 
@@ -490,8 +545,12 @@ pub fn build(b: *std.Build) void {
         test_mod.linkSystemLibrary(quickjs_lib_name, .{});
     }
     linkPlatformLibraries(test_mod, target);
-    // 测试支持直接传入 http(s) 地址，需要 libcurl。
-    test_mod.linkSystemLibrary("curl", .{});
+    // 测试支持直接传入 http(s) 地址，后端与主程序保持一致。
+    if (use_cli_curl) {
+        test_mod.addCMacro("WTREAD_HTTP_BACKEND_CLI_CURL", "1");
+    } else {
+        test_mod.linkSystemLibrary("curl", .{});
+    }
     test_mod.addCMacro("_GNU_SOURCE", "1");
     test_mod.addCMacro("WTREAD_VERSION", b.fmt("\"{s}\"", .{app_version}));
     // 测试直接使用仓库内 embed 的 JS 目录。
@@ -506,6 +565,13 @@ pub fn build(b: *std.Build) void {
     test_mod.addCSourceFiles(.{
         .root = b.path("src"),
         .files = &test_core_sources,
+        .flags = cxx_flags,
+    });
+    test_mod.addCSourceFile(.{
+        .file = b.path(if (use_cli_curl)
+            "src/core/HttpBackendCliCurl.cpp"
+        else
+            "src/core/HttpBackendLibcurl.cpp"),
         .flags = cxx_flags,
     });
     const test_sources = [_][]const u8{

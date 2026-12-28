@@ -120,7 +120,14 @@ class ReaderUi {
     ListItem,
     Quote,
     Code,
+    CodeTop,
+    CodeBottom,
     Image,
+    ImageTop,
+    ImageTitle,
+    ImageAlt,
+    ImageSrc,
+    ImageBottom,
     Separator,
   };
 
