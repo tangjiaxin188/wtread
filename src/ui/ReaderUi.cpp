@@ -701,7 +701,6 @@ std::pair<int, int> TermSize() {
   return {dimensions.dimx > 0 ? dimensions.dimx : 80,
           dimensions.dimy > 0 ? dimensions.dimy : 24};
 }
-
 }  // namespace
 
 ReaderUi::ReaderUi(std::unique_ptr<core::ReaderService> service,
@@ -713,6 +712,11 @@ ReaderUi::ReaderUi(std::unique_ptr<core::ReaderService> service,
       startup_error_(std::move(startup_error)),
       screen_(screen),
       initial_url_(std::move(initial_url)) {
+  if (screen_ != nullptr) {
+    // 默认 FTXUI 会强制将 Ctrl+C 转为 SIGINT；关闭该行为，
+    // 让 Ctrl+C 留给终端复制操作。
+    screen_->ForceHandleCtrlC(false);
+  }
   if (auto_scroll_seconds > 0.0) {
     auto_scroll_seconds_ = auto_scroll_seconds;
   }
@@ -751,7 +755,7 @@ ReaderUi::ReaderUi(std::unique_ptr<core::ReaderService> service,
   home_help_button_ =
       make_button(Mode::Home, "帮助 F1", [this] { help_visible_ = true; });
   home_quit_button_ = make_button(
-      Mode::Home, "退出 Ctrl+C", [this] { Quit(); });
+      Mode::Home, "退出 Ctrl+Q", [this] { Quit(); });
 
   loading_cancel_button_ = make_button(
       Mode::Loading, "取消加载 Esc/c", [this] { CancelLoad(); });
@@ -1204,8 +1208,13 @@ bool ReaderUi::HandleEvent(Event event) {
     return true;
   }
 
-  if (event == Event::CtrlC || event == Event::CtrlQ) {
+  if (event == Event::CtrlQ) {
     Quit();
+    return true;
+  }
+  if (event == Event::CtrlC) {
+    // 不把 Ctrl+C 作为退出快捷键，也不做复制；
+    // 仅消费该事件，避免 FTXUI 将其转换为 SIGINT 退出程序。
     return true;
   }
 
@@ -3298,7 +3307,7 @@ ftxui::Element ReaderUi::RenderHelpModal() {
   rows.push_back(row("r", "重新加载当前文章"));
   rows.push_back(row("Esc / c", "加载中取消加载"));
   rows.push_back(row("?  /  F1", "打开 / 关闭本帮助"));
-  rows.push_back(row("q / Ctrl+C", "退出 wtread"));
+  rows.push_back(row("q / Ctrl+Q", "退出 wtread（Ctrl+C 不退出）"));
   rows.push_back(row("a / s", "切换自动翻页 / 输入浮点数设置速度（秒/行）"));
   rows.push_back(row("t", "显示 / 隐藏目录"));
   rows.push_back(row("本地文件", "输入 /、./、~/ 路径会提示文件，Tab 补全"));

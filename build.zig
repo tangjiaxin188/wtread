@@ -408,6 +408,9 @@ pub fn build(b: *std.Build) void {
         const quickjs_flags = [_][]const u8{
             b.fmt("-std={s}", .{QuickJsConfig.c_std}),
             "-O2",
+            // QuickJS 的 cutils.h 在 musl 下会 fallback 到空指针形式的
+            // offsetof；用编译器内置 __builtin_offsetof 替代，避免 UBSan 报错。
+            "-Doffsetof(type,field)=__builtin_offsetof(type,field)",
         };
         app_mod.addCSourceFiles(.{
             .root = b.path(QuickJsConfig.root),
@@ -474,6 +477,7 @@ pub fn build(b: *std.Build) void {
         const qjs_test_flags = [_][]const u8{
             b.fmt("-std={s}", .{QuickJsConfig.c_std}),
             "-O2",
+            "-Doffsetof(type,field)=__builtin_offsetof(type,field)",
         };
         test_mod.addCSourceFiles(.{
             .root = b.path(QuickJsConfig.root),
